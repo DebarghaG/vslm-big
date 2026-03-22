@@ -1,0 +1,210 @@
+# ──────────────────────────────────────────────────────────────────
+# QED-Nano SMT-LIB Long-Form Training Config
+#
+# For training models to generate very long SMT-LIB programs (1000s–
+# 10000s of lines) for autoformalizing large documents/specifications.
+#
+# Key differences from qed_nano_smtlib.yaml:
+#   - seq_length/max_tokens scaled to match math RL's long-output regime
+#   - Incremental Z3 verification: gives partial credit for valid
+#     prefixes of long programs (progress_ratio 0–1)
+#   - Combined reward:
+#       reward = correctness_weight * z3_reward
+#                + progress_weight * progress_ratio
+#   - Larger memory buffers and longer Z3 timeouts
+#   - seq_parallel=2 for efficient long-sequence training
+#   - LLM grader disabled by default (focus on Z3 signal)
+#
+# Config for:
+#   generation: actor nodes (vLLM inference, long context)
+#   verifier: Z3 incremental verification
+#   finetuning: trainer nodes (DeepSpeed)
+# ──────────────────────────────────────────────────────────────────
+defaults:
+    - base
+    - rewards: smtlib_shaped  # 1.0 correct / 0.4 valid-but-wrong / 0.0 invalid
+    - _self_
+
+model_path: Qwen/Qwen3-4B-Thinking-2507
+model_revision: main
+
+eval_every_n_versions: 12800
+
+preprocess:
+  shared_memory_entry_size: 2000000000  # 2GB — long programs need large buffers
+
+finetune:
+  attempts: 16
+  train_batch_size: 32
+  valid_batch_size: 32
+  gradient_accumulation_passes: 64   # Higher for stable gradients with long seqs
+  seq_length: 49920                  # Match math RL's long-output regime
+  seq_parallel: 2                    # Needed for long sequences
+  learning_rate: 1.0e-6
+  lr_scheduler_type: constant_with_warmup
+  num_warmup_steps: 0
+  rl:
+    entropy_bonus: 0.0001
+    final_entropy_bonus: ${finetune.rl.entropy_bonus}
+    overlong_filtering: false
+  save_checkpoint_steps: 5
+  push_to_hub: false
+  hub_model_id: null
+  hub_model_revision: main
+  hub_ignore_patterns:
+    - "*.pt"
+    - "*.pth"
+
+# ── Actor LLM generation parameters ─────────────────────────────
+llm:
+  parameters:
+    max_tokens: 49152                # Match math RL — enough for ~10K lines
+    temperature: 0.8
+  reasoning_delimiters: ["</think>"]
+  wandb_table:
+    enabled: true
+    keep_last_k_groups: 32
+    log_every_n_groups: 32
+
+test_llm:
+  parameters:
+    max_tokens: 49152
+    temperature: 0.8
+    top_p: 0.95
+    top_k: 20
+
+# ── LLM grader ───────────────────────────────────────────────────
+# Disabled for long-form training — Z3 incremental verification
+# provides sufficient reward signal. Enable for quality grading.
+llm_grader:
+  local: false
+  name: null                         # Disabled — Z3 incremental only
+  vllm_kwargs:
+    num_nodes: 1
+    data-parallel-size: 8
+    tensor-parallel-size: 1
+    max-num-batched-tokens: 24576
+    max-num-seqs: 64
+    max-model-len: 98304
+    gpu-memory-utilization: 0.9
+  sampling_kwargs:
+    temperature: 1.0
+    max_output_tokens: 81920
+    reasoning:
+      effort: medium
+  reasoning_delimiters: ["</think>"]
+  prompt_name: smtlib_v1
+  wandb_table:
+    enabled: true
+    keep_last_k_groups: 32
+    log_every_n_groups: 32
+
+# ── Actor config ─────────────────────────────────────────────────
+actor:
+  llm_max_rollouts: 16               # Fewer rollouts due to longer sequences
+  max_retries: 10
+  shared_memory_entry_size: 2000000000  # 2GB per rollout for long programs
+  rollout_policy: pipelinerl.domains.smtlib.rollouts.generate_smtlib_rollout
+
+  # ── Incremental verification (for long programs) ────────────────
+  # When true, uses /verify_incremental which checks command-by-command
+  # and returns progress_ratio for partial credit.
+  incremental_verification: true
+
+  # ── Reward weights for incremental mode ─────────────────────────
+  # reward = correctness_weight * z3_reward + progress_weight * progress_ratio
+  correctness_reward_weight: 0.5
+  progress_reward_weight: 0.5
+
+  # ── Reward weights for combined mode (unused when llm_grader.name is null)
+  z3_reward_weight: 0.5
+  quality_reward_weight: 0.5
+
+  system_prompt: |
+    You are an expert in formal logic and automated theorem proving. Given a reasoning problem or specification, encode it as a complete, valid SMT-LIB 2.6 program that can be verified by the Z3 theorem prover.
+
+    You may generate programs of any length necessary to fully formalize the problem — from a few lines for simple statements to thousands of lines for complex specifications with many entities, constraints, and relationships.
+
+    Structure your SMT-LIB program in clear sections:
+    1. Logic declaration: (set-logic ALL)
+    2. Sort declarations: all custom sorts
+    3. Function/predicate declarations: all functions and predicates
+    4. Constant declarations: all named entities
+    5. Axioms and rules: universal rules as (assert (forall ...))
+    6. Facts: specific assertions from the problem
+    7. Query: the claim to verify (negated for entailment checking)
+    8. Verification: (check-sat) and optionally (get-model)
+
+    Output your SMT-LIB program in a ```smtlib code block.
+    Use comments (;) to document each section.
+    Declare all sorts, constants, and functions before use.
+
+    For entailment: assert premises, negate conclusion, (check-sat). unsat = entailed (True), sat = not entailed (False).
+    For constraint satisfaction: assert constraints, (check-sat), (get-model).
+
+    After your SMT-LIB program, state: <answer>True</answer> or <answer>False</answer> or <answer>Unknown</answer>
+
+  task_template: |-
+    Encode the following reasoning problem as a complete SMT-LIB program. Be thorough — formalize every entity, predicate, rule, and constraint mentioned in the problem.
+
+    {task}
+
+# ── Environment: Z3 incremental verification ─────────────────────
+# SmtlibEnvironment provides /verify_answer (atomic) and
+# /verify_incremental (command-by-command with progress_ratio).
+environment:
+  _target_: pipelinerl.domains.smtlib.verifier_api.SmtlibEnvironment
+  timeout_ms: 120000                  # 2 minutes for long programs
+
+# ── Dataset loader ───────────────────────────────────────────────
+dataset_loader: pipelinerl.domains.smtlib.load_datasets
+dataset_loader_params:
+  seed: 42
+
+train_dataset_names:
+  - hub_id: yale-nlp/FOLIO
+    split: train
+  - hub_id: allenai/proofwriter-dataset-V2020.12.3
+    config: depth-5
+    split: train
+  - hub_id: ChilleD/StrategyQA
+    split: train
+  - hub_id: renma/ProntoQA
+    split: train
+  # Uncomment to include VLSM's 106K synthetic SFT examples:
+  # - vlsm
+
+test_dataset_names:
+  - hub_id: yale-nlp/FOLIO
+    split: validation
+  - hub_id: allenai/proofwriter-dataset-V2020.12.3
+    config: depth-5
+    split: test
+
+# ── vLLM actor server config ────────────────────────────────────
+vllm_config:
+  use_v1: false
+  vllm_kwargs:
+    dtype: bfloat16
+    gpu-memory-utilization: 0.9
+    num-scheduler-steps: 1
+    disable-log-requests: ""
+    disable-frontend-multiprocessing: ""
+    max-num-seqs: ${actor.llm_max_rollouts}
+    max-num-batched-tokens: 16384
+    max-model-len: ${finetune.seq_length}
+    enable-chunked-prefill: ""        # Critical for long contexts
+    return-tokens-as-token-ids: ""
+    tensor-parallel-size: 1
+    pipeline-parallel-size: 1
+    generation-config: vllm
+
+# ── GPU allocation ───────────────────────────────────────────────
+world:
+  replicas: 1
+  actor_fraction: 24
+  preprocessor_fraction: 0
+  finetune_fraction: 8
+  env_replicas: 2
+  actor_group_port: 9000
+  environment_start_port: 7777

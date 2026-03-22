@@ -1,0 +1,188 @@
+# ──────────────────────────────────────────────────────────────────
+# QED-Nano SMT-LIB Training Config
+#
+# RL training for SMT-LIB program generation on formal reasoning
+# benchmarks. Combined reward signal:
+#   1. Z3 symbolic verification (binary correct/wrong)
+#   2. LLM autoformalization quality grading (0–7 score)
+#
+# reward = z3_reward_weight * z3_reward + quality_reward_weight * (quality_score / 7)
+#
+# To use Z3-only mode (no LLM grading), set llm_grader.name to null
+# and environment._target_ to SmtlibEnvironment.
+#
+# Config for:
+#   generation: actor nodes (vLLM inference)
+#   verifier: Z3 + LLM grader environment
+#   finetuning: trainer nodes (DeepSpeed)
+# ──────────────────────────────────────────────────────────────────
+defaults:
+    - base
+    - rewards: smtlib_shaped  # 1.0 correct / 0.4 valid-but-wrong / 0.0 invalid (from VLSM)
+    - _self_
+
+model_path: Qwen/Qwen3-4B-Thinking-2507
+model_revision: main
+
+eval_every_n_versions: 6400
+
+preprocess:
+  shared_memory_entry_size: 500000000  # 500MB — SMT-LIB outputs are shorter
+
+finetune:
+  attempts: 16
+  train_batch_size: 32
+  valid_batch_size: 32
+  gradient_accumulation_passes: 32
+  seq_length: 16384    # SMT-LIB programs + reasoning fit in fewer tokens
+  seq_parallel: 1      # shorter sequences don't need sequence parallelism
+  learning_rate: 1.0e-6
+  lr_scheduler_type: constant_with_warmup
+  num_warmup_steps: 0
+  rl:
+    entropy_bonus: 0.0001
+    final_entropy_bonus: ${finetune.rl.entropy_bonus}
+    overlong_filtering: false
+  save_checkpoint_steps: 5
+  push_to_hub: false
+  hub_model_id: null
+  hub_model_revision: main
+  hub_ignore_patterns:
+    - "*.pt"
+    - "*.pth"
+
+# ── Actor LLM generation parameters ─────────────────────────────
+llm:
+  parameters:
+    max_tokens: 8192    # SMT-LIB programs are much shorter than NL proofs
+    temperature: 0.8
+  reasoning_delimiters: ["</think>"]
+  wandb_table:
+    enabled: true
+    keep_last_k_groups: 32
+    log_every_n_groups: 32
+
+test_llm:
+  parameters:
+    max_tokens: 8192
+    temperature: 0.8
+    top_p: 0.95
+    top_k: 20
+
+# ── LLM grader for autoformalization quality ─────────────────────
+# Set name to null for Z3-only mode (no LLM grading).
+# When name is set, the rollout uses combined Z3 + LLM reward.
+llm_grader:
+  local: false
+  name: openai/gpt-oss-20b  # Set to null for Z3-only mode
+  vllm_kwargs:
+    num_nodes: 1
+    data-parallel-size: 8
+    tensor-parallel-size: 1
+    max-num-batched-tokens: 24576
+    max-num-seqs: 64
+    max-model-len: 98304
+    gpu-memory-utilization: 0.9
+  sampling_kwargs:
+    temperature: 1.0
+    max_output_tokens: 81920
+    reasoning:
+      effort: medium
+  reasoning_delimiters: ["</think>"]
+  prompt_name: smtlib_v1  # Uses prompts/evaluator_prompts/smtlib_v1.md
+  wandb_table:
+    enabled: true
+    keep_last_k_groups: 32
+    log_every_n_groups: 32
+
+# ── Actor config ─────────────────────────────────────────────────
+actor:
+  llm_max_rollouts: 20   # Lower than Z3-only since LLM grading adds latency
+  max_retries: 10
+  shared_memory_entry_size: 500000000  # 500MB
+  rollout_policy: pipelinerl.domains.smtlib.rollouts.generate_smtlib_rollout
+  # ── Reward weights for combined mode ───────────────────────────
+  # reward = z3_reward_weight * z3_reward + quality_reward_weight * (quality_score / 7)
+  # These are only used when llm_grader.name is set (combined mode).
+  z3_reward_weight: 0.5
+  quality_reward_weight: 0.5
+  system_prompt: |
+    You are an expert in formal logic and automated theorem proving. Given a reasoning problem, encode it as a valid SMT-LIB 2.6 program that can be verified by the Z3 theorem prover.
+
+    Output your SMT-LIB program in a ```smtlib code block.
+    Use (set-logic ALL) unless a more specific logic suffices.
+    Declare all sorts, constants, and functions before use.
+    End with (check-sat).
+
+    For entailment problems: assert all premises, then assert the NEGATION of the conclusion. If Z3 returns unsat, the conclusion is entailed (True). If Z3 returns sat, the conclusion is not entailed (False).
+
+    For constraint satisfaction: assert all constraints and call (check-sat). If sat, use (get-model) to find the assignment.
+
+    After your SMT-LIB program, state your answer: <answer>True</answer> or <answer>False</answer> or <answer>Unknown</answer>
+  task_template: |-
+    Encode the following reasoning problem as an SMT-LIB program:
+
+    {task}
+
+# ── Environment: Z3 + LLM grader ────────────────────────────────
+# SmtlibGraderEnvironment provides both /verify_answer (Z3 only)
+# and /verify_combined (Z3 + LLM grading) endpoints.
+# Switch to SmtlibEnvironment for Z3-only mode.
+environment:
+  _target_: pipelinerl.domains.smtlib.verifier_api.SmtlibGraderEnvironment
+  model_name: ${llm_grader.name}
+  sampling_kwargs: ${llm_grader.sampling_kwargs}
+  prompt_name: ${llm_grader.prompt_name}
+  timeout_ms: 30000
+
+# ── Dataset loader ───────────────────────────────────────────────
+dataset_loader: pipelinerl.domains.smtlib.load_datasets
+dataset_loader_params:
+  seed: 42
+
+train_dataset_names:
+  - hub_id: yale-nlp/FOLIO
+    split: train
+  - hub_id: allenai/proofwriter-dataset-V2020.12.3
+    config: depth-5
+    split: train
+  - hub_id: ChilleD/StrategyQA
+    split: train
+  - hub_id: renma/ProntoQA
+    split: train
+  # Uncomment to include VLSM's 106K synthetic SFT examples as RL training data:
+  # - vlsm
+
+test_dataset_names:
+  - hub_id: yale-nlp/FOLIO
+    split: validation
+  - hub_id: allenai/proofwriter-dataset-V2020.12.3
+    config: depth-5
+    split: test
+
+# ── vLLM actor server config ────────────────────────────────────
+vllm_config:
+  use_v1: false
+  vllm_kwargs:
+    dtype: bfloat16
+    gpu-memory-utilization: 0.9
+    num-scheduler-steps: 1
+    disable-log-requests: ""
+    disable-frontend-multiprocessing: ""
+    max-num-seqs: ${actor.llm_max_rollouts}
+    max-num-batched-tokens: 16384
+    max-model-len: ${finetune.seq_length}
+    return-tokens-as-token-ids: ""
+    tensor-parallel-size: 1
+    pipeline-parallel-size: 1
+    generation-config: vllm
+
+# ── GPU allocation ───────────────────────────────────────────────
+world:
+  replicas: 1
+  actor_fraction: 24
+  preprocessor_fraction: 0
+  finetune_fraction: 8
+  env_replicas: 2
+  actor_group_port: 9000
+  environment_start_port: 7777
